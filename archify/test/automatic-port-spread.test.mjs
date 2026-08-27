@@ -176,8 +176,8 @@ test('architecture: incoming and outgoing relationships keep distinct bottom por
   );
 });
 
-test('architecture: a near-aligned relationship keeps the outside bridge when both endpoints are spread', () => {
-  const html = render('architecture', {
+function twoSidedPortCompetition(connections) {
+  return {
     schema_version: 1,
     diagram_type: 'architecture',
     meta: { title: 'Two-sided port competition' },
@@ -187,16 +187,47 @@ test('architecture: a near-aligned relationship keeps the outside bridge when bo
       { id: 'target', type: 'database', label: 'Target', pos: [300, 100], size: [160, 60] },
       { id: 'target-peer', type: 'database', label: 'Target peer', pos: [560, 100], size: [160, 60] },
     ],
-    connections: [
-      { id: 'source-target', from: 'source', to: 'target', fromSide: 'top', toSide: 'bottom' },
-      { id: 'source-peer-target', from: 'source-peer', to: 'target', fromSide: 'top', toSide: 'bottom' },
-      { id: 'source-target-peer', from: 'source', to: 'target-peer', fromSide: 'top', toSide: 'bottom' },
-    ],
-  });
+    connections,
+  };
+}
 
-  const points = connectionPoints(html, 'source-target');
-  assert.ok(points.length > 2);
-  assert.notEqual(points[0][0], points.at(-1)[0]);
+test('architecture: an unobstructed near-aligned relationship stays straight when both endpoints are spread', () => {
+  const html = render('architecture', twoSidedPortCompetition([
+    { id: 'source-target', from: 'source', to: 'target', fromSide: 'top', toSide: 'bottom' },
+    { id: 'source-peer-target', from: 'source-peer', to: 'target', fromSide: 'top', toSide: 'bottom' },
+    { id: 'source-target-peer', from: 'source', to: 'target-peer', fromSide: 'top', toSide: 'bottom' },
+  ]));
+
+  const straightened = connectionPoints(html, 'source-target');
+  assert.deepEqual(straightened, [[373, 320], [373, 160]]);
+
+  // The sibling that would otherwise have shared that exact slot on target's
+  // bottom edge is nudged clear instead of silently overlapping.
+  const nudgedSibling = connectionPoints(html, 'source-peer-target');
+  const nudgedSiblingPort = nudgedSibling.at(-1);
+  assert.equal(nudgedSiblingPort[1], 160);
+  assert.ok(Math.abs(nudgedSiblingPort[0] - straightened[1][0]) >= 6);
+
+  // The unrelated sibling on source's top edge keeps its own distinct port.
+  const untouchedSibling = connectionPoints(html, 'source-target-peer');
+  assert.ok(Math.abs(untouchedSibling[0][0] - straightened[0][0]) >= 6);
+});
+
+test('architecture: two-sided port competition straightens the same way regardless of connection input order', () => {
+  const forwardHtml = render('architecture', twoSidedPortCompetition([
+    { id: 'source-target', from: 'source', to: 'target', fromSide: 'top', toSide: 'bottom' },
+    { id: 'source-peer-target', from: 'source-peer', to: 'target', fromSide: 'top', toSide: 'bottom' },
+    { id: 'source-target-peer', from: 'source', to: 'target-peer', fromSide: 'top', toSide: 'bottom' },
+  ]));
+  const reversedHtml = render('architecture', twoSidedPortCompetition([
+    { id: 'source-target-peer', from: 'source', to: 'target-peer', fromSide: 'top', toSide: 'bottom' },
+    { id: 'source-peer-target', from: 'source-peer', to: 'target', fromSide: 'top', toSide: 'bottom' },
+    { id: 'source-target', from: 'source', to: 'target', fromSide: 'top', toSide: 'bottom' },
+  ]));
+
+  for (const id of ['source-target', 'source-peer-target', 'source-target-peer']) {
+    assert.deepEqual(connectionPoints(reversedHtml, id), connectionPoints(forwardHtml, id));
+  }
 });
 
 test('architecture: a singly spread near-aligned relationship keeps the bridge when its direct axis is blocked', () => {

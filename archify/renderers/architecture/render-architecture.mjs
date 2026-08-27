@@ -745,6 +745,7 @@ function sideAwareBridgeCandidates(start, end, fromSide, toSide) {
 
 const AUTOMATIC_PORT_CORNER_GUTTER = 16;
 const AUTOMATIC_PORT_ALIGNMENT_DELTA = 16;
+const AUTOMATIC_PORT_SIBLING_GAP = 6;
 
 function portHasCornerClearance(rect, side, point) {
   if (side === 'left' || side === 'right') {
@@ -758,26 +759,33 @@ function portHasCornerClearance(rect, side, point) {
   return false;
 }
 
-function alignFacingPorts(conn, from, to, start, end, fromSide, toSide, ports) {
-  const hasExplicitGeometry = (
+function hasExplicitRouteGeometry(conn) {
+  return Boolean(
     conn.via
     || (conn.route && conn.route !== 'auto')
     || conn.channelX !== undefined
     || conn.channelY !== undefined
-    || conn.labelAt
+    || conn.labelAt,
   );
-  const horizontallyFacing = (
-    (fromSide === 'right' && toSide === 'left')
-    || (fromSide === 'left' && toSide === 'right')
-  );
-  const verticallyFacing = (
-    (fromSide === 'bottom' && toSide === 'top')
-    || (fromSide === 'top' && toSide === 'bottom')
-  );
-  if (hasExplicitGeometry || (!horizontallyFacing && !verticallyFacing)) return { start, end };
+}
+
+function facingAxis(fromSide, toSide) {
+  if ((fromSide === 'right' && toSide === 'left') || (fromSide === 'left' && toSide === 'right')) return 'horizontal';
+  if ((fromSide === 'bottom' && toSide === 'top') || (fromSide === 'top' && toSide === 'bottom')) return 'vertical';
+  return null;
+}
+
+function alignFacingPorts(conn, from, to, start, end, fromSide, toSide, ports) {
+  const axis = facingAxis(fromSide, toSide);
+  if (hasExplicitRouteGeometry(conn) || !axis) return { start, end };
+  const horizontallyFacing = axis === 'horizontal';
+  const verticallyFacing = axis === 'vertical';
 
   const fromSpread = Boolean(ports?.from);
   const toSpread = Boolean(ports?.to);
+  // reconcileDoublySpreadFacingPorts() already tried to straighten this case
+  // upstream; anything still both-spread here could not be aligned safely,
+  // so keep the outside bridge rather than risk overlapping a sibling port.
   if (fromSpread && toSpread) return { start, end };
   const hasExplicitSides = (
     (conn.fromSide && conn.fromSide !== 'auto')
@@ -932,6 +940,128 @@ function connectionEndpointSide(conn, endpoint) {
   if (conn[field] && conn[field] !== 'auto') return conn[field];
   return connectionSides(conn)[field];
 }
+
+// ---- Doubly spread port reconciliation --------------------------------------
+// alignFacingPorts() bails out on a near-aligned pair when both ends are
+// spread, since collapsing either endpoint onto the other's axis could
+// silently overlap a competing sibling port. Resolve that here, once,
+// before any path is built: align directly when the slot is free, or nudge
+// exactly one crowded sibling outward by the minimum gap. Anything less
+// certain keeps its spread ports untouched and falls back to routeVia()'s
+// existing outside bridge.
+
+function connectionSortKey(conn) {
+  return `${conn.id || ''} ${conn.from} ${conn.to} ${conn.label || ''}`;
+}
+
+function portGroupKey(componentId, side) {
+  return `${componentId} ${side}`;
+}
+
+function reconcileDoublySpreadFacingPorts() {
+  const groups = new Map();
+  const register = (componentId, side, conn, endpoint) => {
+    const key = portGroupKey(componentId, side);
+    const list = groups.get(key) || [];
+    list.push({ conn, endpoint });
+    groups.set(key, list);
+  };
+  const portValue = (memberConn, endpoint) => automaticPorts.get(memberConn)[endpoint];
+
+  const candidates = [];
+  for (const conn of asArray(arch.connections)) {
+    if (!components.has(conn.from) || !components.has(conn.to)) continue;
+    const ports = automaticPorts.get(conn);
+    if (!ports) continue;
+    const { fromSide, toSide } = connectionSides(conn);
+    if (ports.from) register(conn.from, fromSide, conn, 'from');
+    if (ports.to) register(conn.to, toSide, conn, 'to');
+    if (!ports.from || !ports.to || hasExplicitRouteGeometry(conn)) continue;
+    const axis = facingAxis(fromSide, toSide);
+    if (!axis) continue;
+    candidates.push({ conn, fromSide, toSide, axis });
+  }
+  candidates.sort((a, b) => {
+    const ak = connectionSortKey(a.conn);
+    const bk = connectionSortKey(b.conn);
+    return ak < bk ? -1 : ak > bk ? 1 : 0;
+  });
+
+  const groupStaysDistinct = (componentId, side, axisIndex, overrides) => {
+    const members = groups.get(portGroupKey(componentId, side)) || [];
+    const valueFor = (member) => {
+      const override = overrides.find((entry) => entry.conn === member.conn && entry.endpoint === member.endpoint);
+      return override ? override.value : portValue(member.conn, member.endpoint)[axisIndex];
+    };
+    for (let i = 0; i < members.length; i += 1) {
+      for (let j = i + 1; j < members.length; j += 1) {
+        if (Math.abs(valueFor(members[i]) - valueFor(members[j])) < AUTOMATIC_PORT_SIBLING_GAP) return false;
+      }
+    }
+    return true;
+  };
+
+  for (const { conn, fromSide, toSide, axis } of candidates) {
+    const ports = automaticPorts.get(conn);
+    const start = ports.from;
+    const end = ports.to;
+    const axisIndex = axis === 'vertical' ? 0 : 1;
+    const delta = Math.abs(start[axisIndex] - end[axisIndex]);
+    if (delta <= 0 || delta >= AUTOMATIC_PORT_ALIGNMENT_DELTA) continue;
+
+    const from = components.get(conn.from);
+    const to = components.get(conn.to);
+    const attempts = [
+      { endpoint: 'to', rect: to, side: toSide, componentId: conn.to, point: end, value: start[axisIndex] },
+      { endpoint: 'from', rect: from, side: fromSide, componentId: conn.from, point: start, value: end[axisIndex] },
+    ];
+
+    for (const attempt of attempts) {
+      const movedPoint = attempt.point.slice();
+      movedPoint[axisIndex] = attempt.value;
+      if (!portHasCornerClearance(attempt.rect, attempt.side, movedPoint)) continue;
+
+      const candidatePoints = attempt.endpoint === 'to' ? [start, movedPoint] : [movedPoint, end];
+      if (!routeHonorsEndpointSides(candidatePoints, fromSide, toSide)) continue;
+      if (!routeClearsEndpointComponents(candidatePoints, from, to)) continue;
+      if (!routeClearsComponents(conn, candidatePoints)) continue;
+
+      const siblings = (groups.get(portGroupKey(attempt.componentId, attempt.side)) || [])
+        .filter((member) => !(member.conn === conn && member.endpoint === attempt.endpoint));
+      const conflicting = siblings.filter((member) => (
+        Math.abs(portValue(member.conn, member.endpoint)[axisIndex] - movedPoint[axisIndex]) < AUTOMATIC_PORT_SIBLING_GAP
+      ));
+
+      if (conflicting.length === 0) {
+        attempt.point[axisIndex] = attempt.value;
+        break;
+      }
+      if (conflicting.length > 1 || hasExplicitRouteGeometry(conflicting[0].conn)) continue;
+
+      const sibling = conflicting[0];
+      const siblingPoint = portValue(sibling.conn, sibling.endpoint);
+      const anchorValue = anchor(attempt.rect, attempt.side)[axisIndex];
+      const direction = siblingPoint[axisIndex] >= anchorValue ? 1 : -1;
+      const nudgedSiblingPoint = siblingPoint.slice();
+      nudgedSiblingPoint[axisIndex] = movedPoint[axisIndex] + direction * AUTOMATIC_PORT_SIBLING_GAP;
+      // Only the anchor slides here; the sibling's actual route is still
+      // built by the normal pass for that connection afterward.
+      if (!portHasCornerClearance(attempt.rect, attempt.side, nudgedSiblingPoint)) continue;
+
+      const overrides = [
+        { conn, endpoint: attempt.endpoint, value: movedPoint[axisIndex] },
+        { conn: sibling.conn, endpoint: sibling.endpoint, value: nudgedSiblingPoint[axisIndex] },
+      ];
+      if (!groupStaysDistinct(attempt.componentId, attempt.side, axisIndex, overrides)) continue;
+
+      attempt.point[axisIndex] = attempt.value;
+      siblingPoint[axisIndex] = nudgedSiblingPoint[axisIndex];
+      break;
+    }
+  }
+}
+
+reconcileDoublySpreadFacingPorts();
 
 function pathFor(conn) {
   if (pathCache.has(conn)) return pathCache.get(conn);
